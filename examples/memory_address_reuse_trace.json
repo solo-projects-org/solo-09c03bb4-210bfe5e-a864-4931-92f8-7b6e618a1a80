@@ -1,0 +1,143 @@
+{
+  "schemaVersion": 1,
+  "traceName": "address-reuse-demo",
+  "traceEvents": [
+    {
+      "ph": "i",
+      "cat": "cpu_instant_event",
+      "s": "t",
+      "name": "[memory]",
+      "ts": 1100,
+      "pid": 1,
+      "tid": 1,
+      "args": {
+        "Bytes": -1000,
+        "Addr": 40960,
+        "Device Type": 0,
+        "Device Id": -1,
+        "Total Allocated": 0
+      }
+    },
+    {
+      "ph": "X",
+      "cat": "user_annotation",
+      "name": "ctc_chunk_0_recompute",
+      "ts": 2000,
+      "dur": 300,
+      "pid": 1,
+      "tid": 1,
+      "args": {}
+    },
+    {
+      "ph": "X",
+      "cat": "user_annotation",
+      "name": "ctc_chunk_1_recompute",
+      "ts": 1000,
+      "dur": 300,
+      "pid": 1,
+      "tid": 1,
+      "args": {}
+    },
+    {
+      "ph": "i",
+      "cat": "cpu_instant_event",
+      "s": "t",
+      "name": "[memory]",
+      "ts": 1050,
+      "pid": 1,
+      "tid": 1,
+      "args": {
+        "Bytes": 1000,
+        "Addr": 40960,
+        "Device Type": 0,
+        "Device Id": -1,
+        "Total Allocated": 0
+      }
+    },
+    {
+      "ph": "X",
+      "cat": "user_annotation",
+      "name": "ctc_chunk_1_backward",
+      "ts": 1300,
+      "dur": 200,
+      "pid": 1,
+      "tid": 1,
+      "args": {}
+    },
+    {
+      "ph": "i",
+      "cat": "cpu_instant_event",
+      "s": "t",
+      "name": "[memory]",
+      "ts": 1200,
+      "pid": 1,
+      "tid": 1,
+      "args": {
+        "Bytes": 400,
+        "Addr": 45056,
+        "Device Type": 0,
+        "Device Id": -1,
+        "Total Allocated": 0
+      }
+    },
+    {
+      "ph": "i",
+      "cat": "cpu_instant_event",
+      "s": "t",
+      "name": "[memory]",
+      "ts": 1150,
+      "pid": 1,
+      "tid": 1,
+      "args": {
+        "Bytes": 600,
+        "Addr": 40960,
+        "Device Type": 0,
+        "Device Id": -1,
+        "Total Allocated": 0
+      }
+    },
+    {
+      "ph": "X",
+      "cat": "user_annotation",
+      "name": "ctc_chunk_0_backward",
+      "ts": 2300,
+      "dur": 200,
+      "pid": 1,
+      "tid": 1,
+      "args": {}
+    },
+    {
+      "ph": "i",
+      "cat": "cpu_instant_event",
+      "s": "t",
+      "name": "[memory]",
+      "ts": 2050,
+      "pid": 1,
+      "tid": 1,
+      "args": {
+        "Bytes": 250,
+        "Addr": 49152,
+        "Device Type": 0,
+        "Device Id": -1,
+        "Total Allocated": 0
+      }
+    },
+    {
+      "ph": "i",
+      "cat": "cpu_instant_event",
+      "s": "t",
+      "name": "[memory]",
+      "ts": 2000,
+      "pid": 1,
+      "tid": 1,
+      "args": {
+        "Bytes": -400,
+        "Addr": 45056,
+        "Device Type": 0,
+        "Device Id": -1,
+        "Total Allocated": 0
+      }
+    }
+  ],
+  "note": "演示同址释放后复用与边界时刻释放（事件故意乱序）"
+}

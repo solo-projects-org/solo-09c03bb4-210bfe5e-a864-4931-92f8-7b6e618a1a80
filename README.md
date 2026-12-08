@@ -55,7 +55,8 @@ pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-自测（227 项断言，含随机矩阵、独立 `nn.CTCLoss` 参考、非法对齐、HTTP 层）：
+自测（242 项断言，含随机矩阵、独立 `nn.CTCLoss` 参考、非法对齐、HTTP 层、
+Profiler 标记与流式内存分析）：
 
 ```bash
 ./run_tests.sh
@@ -138,16 +139,92 @@ python scripts/make_example.py
 `loss=null`、`gradients={"weight":[],"bias":[]}`、`comparison=null`，并保留对齐诊断。
 请求结构错误返回 HTTP 400。
 
+## 4b. 分块 CTC 跨块存活 CPU 分配分析（Profiler + 流式轨迹接口）
+
+训练员关心的问题：**分块 CTC 反传时，上一块分配的 CPU 张量有多少留到了下一块。**
+本服务用 PyTorch Profiler 给每块的重算/反传打标记，再由一个**流式**轨迹分析接口
+按时间匹配 CPU 分配与释放，按块号给出跨块存活的笔数与字节数。
+
+### 标记与轨迹导出
+
+- 阶段 B 每块的“对齐表重算”和“声学头反传”分别由
+  `torch.profiler.record_function` 标记为
+  `ctc_chunk_<i>_recompute` / `ctc_chunk_<i>_backward`（complete 事件，见
+  `app/ctc_chunk.py` 的 `run_profiled_verification`）。
+- 用 `profile(activities=[CPU], profile_memory=True)` 包裹**一次**
+  `run_verification`，CPU 张量的分配/释放写成 `name="[memory]"` 的
+  `cpu_instant_event`，字段为 `args.Addr` 与带符号 `args.Bytes`
+  （正=分配，负=释放；`Device Type=0` 即 CPU）。
+
+导出单次运行的 Chrome Trace JSON：
+
+```bash
+python scripts/export_trace.py \
+    --request examples/repeat_labels_across_chunks.json \
+    --out /tmp/ctc-trace.json
+# 输出：trace events=4051 memory_events=1366 markers=[ctc_chunk_0/1_recompute/backward]
+```
+
+### 流式分析接口 `POST /memory/analyze`（别名 `/api/memory/analyze`）
+
+请求体是 Chrome Trace 的 **UTF-8 JSON**，按任意字节边界流式读入并增量解析，
+不要求一次载入整文件：
+
+```bash
+# 整文件
+curl -sS -X POST http://localhost:8000/memory/analyze \
+    -H 'Content-Type: application/json' \
+    --data-binary @/tmp/ctc-trace.json | python3 -m json.tool
+
+# 分块传输（服务端 request.stream() 逐块消费）
+curl -sS -X POST http://localhost:8000/api/memory/analyze \
+    -H 'Transfer-Encoding: chunked' -H 'Content-Type: application/json' \
+    --data-binary @/tmp/ctc-trace.json
+```
+
+### 匹配与报告口径
+
+- 按 `[memory]` 事件的 `Addr` 配对分配（正 `Bytes`）与释放（负 `Bytes`）；
+  **同址释放后该地址可再次分配**；同址同刻按**原文件顺序**处理；
+  没有对应分配的释放直接略过（计数 `unmatched_frees_skipped`）。
+- 事件**可乱序**：内部按 `(ts, 原文件序号)` 归并，乱序输入与有序输入同结果。
+- 按块号报告：本块标记区间内的分配中，到“下一块开始”时刻仍存活的**笔数与字节数**；
+  **恰在该时刻释放的算已释放**（同一时刻先排空内存事件、再处理标记）。
+  处理顺序的最后一块没有下一块，单独给出轨迹结束时的存活（`last_chunk_report_at_trace_end`）。
+- 只报错（HTTP 400，不出部分报告）的情形：**JSON 损坏/截断、无标记、标记交叠、
+  同址未释放又分配**。
+
+### 有界内存（不随无关事件数增长）
+
+- 扫描器逐事件抽取，`[memory]` 与 `ctc_chunk_*` 之外的事件读到即弃；
+  相关事件与待匹配分配在内存中**最多各留 4096 条**（`MAX_EVENTS`）。
+- 相关事件超 4096：按 `(ts, seq)` 排序写 JSONL 临时段，分析时 k 路归并；
+  待匹配存活分配超 4096：下沉到临时 sqlite 库。报告 `bounded_resources`
+  回传外存段数、缓冲观测上限与**临时文件峰值字节** `peak_temp_file_bytes`，
+  临时文件在请求结束（含报错）后自动清理。
+
+### 随附的“地址复用”请求
+
+```bash
+./examples/send_memory_trace.sh
+# 轨迹 examples/memory_address_reuse_trace.json（事件故意乱序）演示：
+#   Addr=0xA000 先分配 1000、释放，再同址分配 600（不同大小），后者存活；
+#   Addr=0xB000 的 400 字节恰在下一块开始时刻释放（算已释放）。
+```
+
 ## 5. 代码结构
 
 ```
 app/
-  main.py          # FastAPI 路由：/health、/、/verify、/api/ctc/verify
-  ctc_chunk.py     # 请求归一化、CTC DP、跨块边界消息、逐块重算与梯度累加、参考路、计量
-  selfcheck.py     # 交付前自测（python -m app.selfcheck）
+  main.py          # FastAPI 路由：/health、/、/verify(+别名)、/memory/analyze(+别名)
+  ctc_chunk.py     # 请求归一化、CTC DP、跨块边界、逐块重算/反传、Profiler 标记与导出
+  trace_analyzer.py# 流式 UTF-8/JSON 扫描、有界外存归并、同址匹配与跨块存活分析
+  selfcheck.py     # 交付前自测（python -m app.selfcheck，242 项）
 scripts/
-  make_example.py  # 确定性生成 examples/ 下请求
-examples/          # 重复标签跨块请求、非法样例、期望响应、发送脚本
+  make_example.py  # 确定性生成 examples/ 下 CTC 请求
+  export_trace.py  # 导出单次运行的 Chrome Trace（profile_memory=True）
+examples/          # CTC 请求/期望响应、内存地址复用轨迹与两个发送脚本
+tests/             # pytest 回归（CTC 3 项 + 轨迹分析 19 项）
 Dockerfile / docker-compose.yml / requirements.txt / .dockerignore
 run_tests.sh
 REPORT.md          # 交付报告：完成内容、实测结果、余项

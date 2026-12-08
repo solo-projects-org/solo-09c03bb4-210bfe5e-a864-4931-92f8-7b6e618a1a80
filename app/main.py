@@ -10,18 +10,24 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException, Request
 
 from .ctc_chunk import RequestShapeError, run_verification
+from .trace_analyzer import TraceAnalyzer, TraceFormatError
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger("ctc_chunk.api")
+
+# 流式分析临时段/下沉库的根目录（报告中回传临时文件峰值字节）。
+TRACE_TMP_ROOT = os.environ.get("CTC_TRACE_TMPDIR") or os.path.join(
+    tempfile.gettempdir(), "ctc-trace-analyze")
 
 
 @asynccontextmanager
@@ -71,7 +77,10 @@ def root() -> dict[str, Any]:
         "usage": "POST /verify with the JSON request body (see examples/).",
         "docs": "/docs",
         "health": "/health",
-        "endpoints": ["/verify", "/api/ctc/verify", "/ctc/verify", "/api/verify", "/health"],
+        "endpoints": [
+            "/verify", "/api/ctc/verify", "/ctc/verify", "/api/verify",
+            "/memory/analyze", "/api/memory/analyze", "/health",
+        ],
         "tolerance_default": 1e-6,
     }
 
@@ -109,3 +118,68 @@ def verify(raw: dict[str, Any] = Body(..., description="分块 CTC 核对请求�
             result["alignment"]["recomputed_alignment_frames"],
         )
     return result
+
+
+@app.post("/memory/analyze", tags=["memory"])
+@app.post("/api/memory/analyze", tags=["memory"])
+async def analyze_memory_trace(request: Request) -> dict[str, Any]:
+    """流式接收 Chrome Trace（UTF-8 JSON），报告分块 CPU 分配的跨块存活。
+
+    请求体按任意字节边界流式读入并增量解析：按 ``[memory]`` 事件的
+    ``args.Addr`` 与带符号 ``args.Bytes`` 匹配 CPU 分配（正）与释放（负），
+    结合 ``ctc_chunk_<i>_(recompute|backward)`` 标记区间，按块号报告本块分配
+    中到下一块开始仍存活的笔数与字节数（恰在该时刻释放的算已释放）。
+
+    解析内存不随无关事件数增长；相关事件/待匹配分配各有 4096 条上限，
+    超出自动外存归并/下沉，报告回传临时文件峰值字节。
+
+    以下情况只返回 HTTP 400 结构化错误：JSON 损坏或截断、无标记、标记交叠、
+    同址未释放又分配。
+    """
+    os.makedirs(TRACE_TMP_ROOT, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix="req-", dir=TRACE_TMP_ROOT)
+    analyzer = TraceAnalyzer(tmp_dir=tmp_dir)
+    total_bytes = 0
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total_bytes += len(chunk)
+            try:
+                analyzer.feed_bytes(chunk)
+            except TraceFormatError as exc:
+                logger.warning("trace stream rejected: %s", exc)
+                raise HTTPException(status_code=400, detail={
+                    "error": "trace_format_error",
+                    "message": str(exc),
+                    "bytes_received": total_bytes,
+                }) from exc
+        try:
+            report = analyzer.finish()
+        except TraceFormatError as exc:
+            logger.warning("trace finalize rejected: %s", exc)
+            raise HTTPException(status_code=400, detail={
+                "error": "trace_format_error",
+                "message": str(exc),
+                "bytes_received": total_bytes,
+            }) from exc
+    finally:
+        # 分析器自身会清理段文件与下沉库；目录兜底删除
+        try:
+            os.rmdir(tmp_dir)
+        except OSError:
+            pass
+
+    report["request"] = {
+        "content_type": request.headers.get("content-type"),
+        "bytes_received": total_bytes,
+        "streaming": True,
+    }
+    logger.info(
+        "memory analyze ok: chunks=%s relevant=%s spill_runs=%s peak_temp=%s",
+        report.get("processing_order"),
+        report["event_counts"].get("relevant_events_processed"),
+        report["bounded_resources"].get("spill_run_files"),
+        report["bounded_resources"].get("peak_temp_file_bytes"),
+    )
+    return report

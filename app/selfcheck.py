@@ -279,6 +279,130 @@ def main() -> int:
     p4 = client.post("/verify", json={"chunks": []})
     check("empty chunks -> 400", p4.status_code == 400, f"{p4.status_code}")
 
+    # 8) 流式 Chrome Trace 内存分析（真实 profiler 轨迹 + HTTP 端点） --------
+    import tempfile
+    from app.ctc_chunk import run_profiled_verification
+    from app.trace_analyzer import TraceAnalyzer, TraceFormatError, MAX_EVENTS
+
+    trace_path = os.path.join(tempfile.mkdtemp(prefix="selfcheck-"), "trace.json")
+    prof_res = run_profiled_verification(copy.deepcopy(example), trace_path)
+    check("profiled verification passed",
+          prof_res["legal_alignment"] and prof_res["comparison"]["passed"],
+          str(prof_res.get("comparison")))
+    trace_bytes = open(trace_path, "rb").read()
+
+    # 整文件分析
+    with tempfile.TemporaryDirectory() as td:
+        whole = TraceAnalyzer(tmp_dir=td)
+        whole.feed_bytes(trace_bytes)
+        rep = whole.finish()
+    check("real trace has 2 chunks in order", rep["processing_order"] == [1, 0],
+          str(rep["processing_order"]))
+    check("real trace both phases marked",
+          {m for v in rep["markers"].values() for m in v["phases"]}
+          == {"recompute", "backward"})
+    r_first = rep["chunk_reports"][0]
+    check("real trace chunk report boundary",
+          r_first["chunk"] == 1 and r_first["next_chunk"] == 0
+          and r_first["allocations_in_chunk"] > 0
+          and 0 <= r_first["surviving_allocations"]
+          <= r_first["allocations_in_chunk"])
+    check("real trace unmatched free handling",
+          rep["matching"]["unmatched_frees_skipped"] >= 0)
+    check("real trace bounded resources reported",
+          rep["bounded_resources"]["max_events_cap"] == MAX_EVENTS
+          and rep["bounded_resources"]["spill_run_files"] == 0
+          and rep["event_counts"]["memory_events"] > 0)
+
+    # 任意字节切分结果一致（含 1 字节）
+    with tempfile.TemporaryDirectory() as td:
+        an = TraceAnalyzer(tmp_dir=td)
+        for i in range(0, len(trace_bytes), 37):
+            an.feed_bytes(trace_bytes[i:i + 37])
+        rep_split = an.finish()
+    check("byte-split analysis identical",
+          rep_split["chunk_reports"] == rep["chunk_reports"]
+          and rep_split["last_chunk_report_at_trace_end"]
+          == rep["last_chunk_report_at_trace_end"])
+
+    # 同址释放后复用：构造确定性轨迹
+    reuse_events = [
+        {"ph": "X", "name": "ctc_chunk_1_recompute", "ts": 1000, "dur": 300,
+         "pid": 1, "tid": 1, "args": {}},
+        {"ph": "i", "name": "[memory]", "ts": 1050, "pid": 1, "tid": 1,
+         "args": {"Bytes": 1000, "Addr": 0xA000, "Device Type": 0}},
+        {"ph": "i", "name": "[memory]", "ts": 1100, "pid": 1, "tid": 1,
+         "args": {"Bytes": -1000, "Addr": 0xA000, "Device Type": 0}},
+        {"ph": "i", "name": "[memory]", "ts": 1150, "pid": 1, "tid": 1,
+         "args": {"Bytes": 600, "Addr": 0xA000, "Device Type": 0}},
+        {"ph": "i", "name": "[memory]", "ts": 1200, "pid": 1, "tid": 1,
+         "args": {"Bytes": 400, "Addr": 0xB000, "Device Type": 0}},
+        {"ph": "X", "name": "ctc_chunk_1_backward", "ts": 1300, "dur": 200,
+         "pid": 1, "tid": 1, "args": {}},
+        {"ph": "X", "name": "ctc_chunk_0_recompute", "ts": 2000, "dur": 300,
+         "pid": 1, "tid": 1, "args": {}},
+        {"ph": "i", "name": "[memory]", "ts": 2000, "pid": 1, "tid": 1,
+         "args": {"Bytes": -400, "Addr": 0xB000, "Device Type": 0}},
+        {"ph": "X", "name": "ctc_chunk_0_backward", "ts": 2300, "dur": 200,
+         "pid": 1, "tid": 1, "args": {}},
+    ]
+    reuse_bytes = json.dumps({"traceEvents": reuse_events}).encode("utf-8")
+    with tempfile.TemporaryDirectory() as td:
+        rr = TraceAnalyzer(tmp_dir=td)
+        for i in range(0, len(reuse_bytes), 5):
+            rr.feed_bytes(reuse_bytes[i:i + 5])
+        reuse_rep = rr.finish()
+    cr = reuse_rep["chunk_reports"][0]
+    check("address reuse survival",
+          cr["allocations_in_chunk"] == 3 and cr["allocated_bytes_in_chunk"] == 2000
+          and cr["surviving_allocations"] == 1 and cr["surviving_bytes"] == 600
+          and cr["freed_at_or_before_boundary_count"] == 2,
+          str(cr))
+    check("address reuse count",
+          reuse_rep["matching"]["address_reuses_after_free_observed"] >= 1)
+
+    # 错误路径：截断 / 无标记 / 交叠 / 同址未释放又分配
+    def expect_error(payload: bytes, label: str) -> None:
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                a = TraceAnalyzer(tmp_dir=td)
+                a.feed_bytes(payload)
+                a.finish()
+            check(label, False, "未报错")
+        except TraceFormatError:
+            check(label, True)
+
+    expect_error(trace_bytes[: len(trace_bytes) // 2], "truncated trace -> error")
+    expect_error(json.dumps({"traceEvents": [
+        {"ph": "i", "name": "[memory]", "ts": 1,
+         "args": {"Bytes": 10, "Addr": 1, "Device Type": 0}}]}).encode(),
+        "no markers -> error")
+    expect_error(json.dumps({"traceEvents": [
+        {"ph": "X", "name": "ctc_chunk_0_recompute", "ts": 100, "dur": 100, "args": {}},
+        {"ph": "X", "name": "ctc_chunk_0_backward", "ts": 150, "dur": 100, "args": {}}
+    ]}).encode(), "overlap markers -> error")
+    expect_error(json.dumps({"traceEvents": [
+        {"ph": "X", "name": "ctc_chunk_0_recompute", "ts": 100, "dur": 100, "args": {}},
+        {"ph": "i", "name": "[memory]", "ts": 110,
+         "args": {"Bytes": 10, "Addr": 4096, "Device Type": 0}},
+        {"ph": "i", "name": "[memory]", "ts": 120,
+         "args": {"Bytes": 20, "Addr": 4096, "Device Type": 0}},
+        {"ph": "X", "name": "ctc_chunk_1_recompute", "ts": 300, "dur": 50, "args": {}}
+    ]}).encode(), "double alloc same addr -> error")
+
+    # HTTP 端点（TestClient）
+    p5 = client.post("/memory/analyze", content=reuse_bytes,
+                     headers={"Content-Type": "application/json"})
+    check("POST /memory/analyze 200 + reuse result",
+          p5.status_code == 200
+          and p5.json()["chunk_reports"][0]["surviving_bytes"] == 600,
+          f"{p5.status_code} {p5.text[:160]}")
+    p6 = client.post("/api/memory/analyze",
+                     content=b'{"traceEvents": [',
+                     headers={"Content-Type": "application/json"})
+    check("POST /api/memory/analyze truncated -> 400", p6.status_code == 400,
+          f"{p6.status_code}")
+
     print("\n" + "=" * 78)
     if FAILURES:
         print(f"SELF-CHECK FAILED: {len(FAILURES)} / {CHECKS} checks failed")

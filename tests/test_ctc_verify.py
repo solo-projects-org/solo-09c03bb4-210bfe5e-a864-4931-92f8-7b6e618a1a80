@@ -1,6 +1,6 @@
 """pytest 风格的冒烟/回归测试。
 
-完整 227 项断言见 ``app/selfcheck.py``（``python -m app.selfcheck``）。
+完整 242 项断言见 ``app/selfcheck.py``（``python -m app.selfcheck``），
 本文件提供 pytest 入口，断言交付样例的端到端数值结论与非法对齐行为。
 
 运行：

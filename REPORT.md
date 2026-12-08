@@ -1,160 +1,139 @@
-# 交付报告：长录音分块 CTC 与整段 CTC 的损失/梯度核对接口
+# 交付报告：分块 CTC 损失/梯度核对 + 跨块存活 CPU 分配的 Profiler 流式分析
 
 - 交付时间：2026-12-08
 - 技术栈：FastAPI 0.165.2 + Uvicorn 0.56.0 + CPU PyTorch 2.15.0+cpu（Python 3.11，x86_64）
 - 启动方式：`docker compose up --build`（宿主 8000 端口）；本地等价验证用 venv + uvicorn
-- 验收指标：分块路 vs 去除补齐帧后一次 `CTCLoss(reduction='sum')` 前向/反传的损失与
-  声学头 `W/b` 梯度，逐项绝对误差 ≤ 1e-6。**实测主样例最大误差 7.3e-15，227 项自测全过。**
+- 验收指标：
+  1. 分块路 vs 一次 `CTCLoss(reduction='sum')` 的损失/梯度逐项绝对误差 ≤ 1e-6，
+     实测主样例最大误差 7.3e-15；
+  2. Profiler 标记 + 单次运行 Chrome Trace（`profile_memory=True`）+ 流式内存分析接口，
+     按块号报告“本块分配到下一块开始仍存活”的笔数/字节。
+- **自测：原 227 项 + 新增 15 项 = 242 项全过；pytest 22 项全过。**
 
 ---
 
-## 一、完成内容
+## 一、本次新增功能（在既有核对服务之上）
 
-### 1. 可运行的核对服务（`app/`）
+### 1. PyTorch Profiler 分块标记与单次运行轨迹导出（`app/ctc_chunk.py`、`scripts/export_trace.py`）
 
-- `app/main.py`：FastAPI 应用。
-  - `GET /health`：服务/ torch 版本/线程数健康检查（Compose healthcheck 使用）。
-  - `GET /`：服务说明与端点列表；`/docs` 提供 Swagger。
-  - `POST /verify`（别名 `/api/ctc/verify`、`/ctc/verify`、`/api/verify`）：执行核对。
-  - 请求结构错误返回 400；无合法对齐返回 HTTP 200 且 `legal_alignment=false`。
-- `app/ctc_chunk.py`：核心引擎，纯 CPU/torch 实现，含
-  - 宽容的请求归一化（`chunks/feature_chunks/blocks/...`、`targets/labels/...`、
-    `head.weight` 的 `[V,D]` 与 `[D,V]` 两种约定、顶层 `valid_frames`、省略 head 时按
-    `seed` 确定性生成同一初值等）；
-  - CTC 展开标签 `z=[0,y0,0,y1,…,0]`（`U=2L+1`）的 log 空间前向/后向 DP（向量化行递推），
-    递推语义与 PyTorch CTC、暴力枚举对齐三方一致；
-  - **跨块对齐延续**：阶段 A 前向扫描只携带每块末尾 log-α 边界向量；梯度阶段逆序处理，
-    用后一块 `C[0]` 作 β 边界重算当前块 α/β 表；
-  - **分块梯度等价**：由前后向表得逐帧系数 `g[t,c]=∂L/∂logp[t,c]`，对当前块构造
-    `(g·log_softmax(head(f_chunk))).sum()` 代理标量并 `autograd.grad`，逐块累加
-    `W/b` 梯度后立即释放该块图——代码中每次迭代只新建一块的头图，
-    `autograd.grad` 默认释放图，响应回传 `max_concurrent_acoustic_head_backprop_graphs=1`
-    与 `full_acoustic_output_concatenated_in_chunked_path=false`；
-  - 参考路：有效帧拼接后一次 `log_softmax + F.ctc_loss(reduction='sum')` 前向/反传；
-  - 合法性判定与中文原因（含最少帧数公式 `L + 相邻相同标签对数`）；
-  - 对齐状态字节计量 `AlignmentMemoryMeter` 与重算帧计数。
-- `app/selfcheck.py`：227 项断言的交付自测（`python -m app.selfcheck [--write-expected]`）。
+- 阶段 B（逆序逐块）的两个区间分别用 `torch.profiler.record_function` 标记：
+  - `ctc_chunk_<i>_recompute`：本块 α/β/D 对齐表重算与后验系数 `g`；
+  - `ctc_chunk_<i>_backward`：仅本块声学头建图反传。
+- 新增 `run_profiled_verification(raw, trace_path)`：以
+  `profile(activities=[CPU], profile_memory=True)` 包裹**一次** `run_verification`，
+  标记与内存事件来自同一次运行，`export_chrome_trace` 写盘。
+- 实测主样例轨迹：`trace events=4051`、其中 `name="[memory]"` 的 CPU 内存事件
+  **1366 条**、4 个分块标记（块 0/1 各 recompute+backward），文件约 1.1 MB。
+- `scripts/export_trace.py` 一条命令导出并自检（缺内存事件/标记则非零退出）。
 
-### 2. Docker Compose 交付（仓库根）
+### 2. 流式 Chrome Trace 内存分析器（`app/trace_analyzer.py`）
 
-- `Dockerfile`：`python:3.11-slim-bookworm` + `libgomp1`（CPU torch OpenMP 依赖），
-  先从 PyTorch CPU 索引安装实测同版本 `torch==2.15.0+cpu`，再装 `requirements.txt`
-  （fastapi/pydantic/uvicorn/httpx 钉版本），内置 `HEALTHCHECK`，
-  `CMD uvicorn app.main:app --host 0.0.0.0 --port 8000`。
-- `docker-compose.yml`：服务 `ctc-chunk-verify`，端口 `8000:8000`，
-  `CTC_TORCH_THREADS=4`，带 healthcheck 与 `restart: unless-stopped`。
-- `.dockerignore`、`requirements.txt`、`run_tests.sh`。
+- **流式 UTF-8 解码器**：任意字节边界喂入，只缓存至多 3 个不完整续字节；
+  多字节字符被切碎与整段解码结果一致；末尾残留多字节按截断报错。
+- **手写有界 JSON 扫描器**：只认 `traceEvents`（支持对象包裹与裸数组、顶层其它键、
+  嵌套容器/字符串转义），逐事件抽取；非 `[memory]`/`ctc_chunk_*` 事件读到即弃，
+  解析内存不随无关事件数增长。
+- **有界 + 外存**：相关事件缓冲用二分插入维持 `(ts, seq)` 有序，满 **4096** 条写
+  JSONL 临时段，分析时 k 路堆归并；待匹配存活分配超 4096 下沉临时 sqlite 库。
+  临时文件峰值字节如实计入报告，请求结束（含报错）自动清理。
+- **同址匹配语义**：正 `Bytes` 分配、负 `Bytes` 释放按 `Addr` 配对；同址释放后可
+  再分配；同址同刻按原文件序号；无主释放略过；**同址未释放又分配只报错**。
+- **乱序与边界**：按 `(ts, 原文件序号)` 全局归并；同一时刻先排空内存事件再处理
+  标记，因此“恰在下一块开始时刻释放”的分配在结算时计为已释放。
+- 只报错（`TraceFormatError`）：JSON 损坏/截断、无标记、标记交叠、同址未释放又分配。
 
-### 3. 重复标签跨块 API 请求与证据（`examples/`）
+### 3. 流式 API（`app/main.py`）
 
-- `repeat_labels_across_chunks.json`：**题目要求的附样例**。
-  - `targets=[3,3]`（相邻重复标签，对齐中必须有空白帧隔开）；
-  - 两个按时间排列的块：块 0 原始 8 行、`valid_frames=6`（跳 2 补齐帧），
-    块 1 原始 7 行、`valid_frames=6`（跳 1 补齐帧），总有效帧 T=12；
-  - D=4、V=7，随请求携带两路共用的确定性线性头 `weight[7,4]` 与 `bias[7]`；
-  - 重复标签的 CTC 对齐状态跨越两块边界延续。
-- `expected_response.json`：该请求的完整实测响应（含两路全量梯度与逐项误差）。
-- `illegal_repeated_labels_too_few_frames.json`：无合法对齐样例（`[5,5]` 至少 3 帧，
-  实际 T=2）。
-- `send_example.sh`：一键 curl 发送主样例并打印核对结论。
-- `scripts/make_example.py`：确定性重新生成上述请求。
-- `tests/test_ctc_verify.py`：pytest 回归入口；`tests/selfcheck_output.log`：最终自测日志。
-- `README.md`：接口契约、启动方式、算法与口径说明。
+- `POST /memory/analyze`（别名 `/api/memory/analyze`）：`async` 路由用
+  `request.stream()` 逐块消费请求体，逐块 `feed_bytes`，最后 `finish` 出报告；
+  解析错误统一转 HTTP 400 结构化 `detail`。报告含 `chunk_reports`（每块到下一块
+  开始的存活笔数/字节、边界前释放数）、`last_chunk_report_at_trace_end`、
+  `matching`、`event_counts`、`bounded_resources`（含临时文件峰值字节）。
+- 临时目录可用环境变量 `CTC_TRACE_TMPDIR` 覆盖，默认 `/tmp/ctc-trace-analyze`。
+
+### 4. 样例与脚本（`examples/`）
+
+- `memory_address_reuse_trace.json`：**地址复用**演示轨迹（事件故意乱序）：
+  `Addr=0xA000` 先分配 1000 字节、释放，再同址分配 600 字节（不同大小，模拟 CPU
+  缓存分配器），后者留到下一块；`Addr=0xB000` 的 400 字节恰在下一块开始时刻释放。
+- `send_memory_trace.sh`：一键发送并打印跨块存活/复用/有界资源结论。
 
 ---
 
 ## 二、实测结果
 
-### 1. 交付自测（最终代码，`./run_tests.sh`）
+### 1. 真实 profiler 轨迹的跨块存活（主样例，2 块、targets=[3,3]）
 
-```
-SELF-CHECK ALL PASSED: 227 checks   (exit 0)
-主样例最大绝对误差: loss=0.000e+00 dW=7.327e-15 db=1.776e-15
-主样例对齐峰值字节: 1136；重算对齐帧数: 24
-```
+阶段 B 逆序处理，处理顺序为块 1 → 块 0：
 
-覆盖：
+| 块 | 本块分配 | 到下一块开始仍存活 | 边界前已释放 |
+|---|---|---|---|
+| 块 1 → 块 0 | 207 笔 / 12,826 B | **4 笔 / 456 B** | 203 笔 / 12,370 B |
+| 块 0（末块，无下一块，轨迹结束口径） | 221 笔 / 13,388 B | 0 笔 / 0 B | 221 笔 / 13,388 B |
 
-- 主样例及 18 个构造/随机用例（单标签 T=1、不同标签最小 T=L、重复对最小帧、
-  三重重复、3/4 块切分、长目标 L=48 含多组重复、seeded 随机目标/切块/补齐）；
-- 每个合法用例都与**独立评分参考** `nn.Linear + nn.CTCLoss(reduction='sum')`
-  端到端反传得到的 `weight.grad/bias.grad` 比较，偏差均在 ~1e-14；
-- 补齐不变性：同一有效数据增加 6 个补齐行后，损失差 0、W 梯度最大差 0；
-- 字段别名与 `(D,V)` 权重约定：误差 2.2e-16；
-- float32 路径样例最大误差 7.15e-7（仍 < 1e-6；接口默认 float64 以保证余量）；
-- 非法对齐：样例返回原因「…相邻相同标签 1 对…至少需要 3 个有效帧…T=2」、
-  `gradients={"weight":[],"bias":[]}`、`recomputed_alignment_frames=0`、
-  峰值字节 440，且参考 `F.ctc_loss` 前向为 inf，判定一致；
-  `[1,1,1]` 仅 1 帧返回「至少需要 5」；
-- FastAPI `TestClient`：`/health` 200、`POST /verify` 主样例 200 且 `passed=true`、
-  `/api/ctc/verify` 非法样例 200 `legal_alignment=false`、targets 含 0 与空 chunks
-  均 400。
+- `address_reuses_after_free_observed = 683`（真实 CPU 分配器的同址复用次数），
+  `unmatched_frees_skipped = 0`；
+- `total_trace_events_seen=4051`、`relevant=1370`（1366 内存 + 4 标记），
+  缓冲观测峰值 1370 ≤ 4096，未触发外存（`spill_run_files=0`）。
 
-DP 正确性的独立验证（开发期原型，`/tmp/ctc-work/proto_ctc2.py`）：在 14 组
-`(目标, 帧数)` 上，自实现 DP 损失与**暴力枚举全部对齐路径**、与 `F.ctc_loss`
-三者完全相同（非法情形同为 inf），前向/后向 `logZ` 一致性 ~1e-16。
+### 2. 任意字节切分一致性（真实 1.1 MB 轨迹）
 
-### 2. 真实 HTTP 进程实测（uvicorn，非仅 TestClient）
+对同一轨迹分别按 **1/2/7/64/100/4096/100000 字节**切块喂入，`chunk_reports` 与
+末块报告与整文件分析**逐项相同**（1 字节一块即 1,144,379 次 feed 也一致）；
+另在含中文多字节的顶层键上按 1–5 字节切碎，UTF-8 解码与结论一致。
 
-以 `/tmp/ctc-venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000`
-启动后：
+### 3. HTTP 流式与错误路径（真实 uvicorn 进程，非仅 TestClient）
 
-- `GET /health` → 200：`{"status":"ok","torch":"2.15.0+cpu","device":"cpu",...}`；
-- `POST /verify` + `examples/repeat_labels_across_chunks.json` → HTTP 200，
-  响应 3585 字节，耗时 ~0.045 s：
-  - `loss.chunked_sum = loss.reference_sum = 15.850800310296796`，`abs_diff = 0.0`；
-  - `max_abs_weight_grad_error = 7.33e-15`，`max_abs_bias_grad_error = 1.78e-15`；
-  - 28/28 个 W 元素、7/7 个 b 元素在 1e-6 内；`comparison.passed = true`；
-  - `alignment_state_peak_bytes = 1136`，`recomputed_alignment_frames = 24`
-    （T=12，α/β 各重算 12 行），`expanded_target_length U=5`；
-- `POST /api/ctc/verify` + 非法样例 → 200，原因与空梯度符合预期；
-- `GET /docs` → 200，`/openapi.json` 列出 4 个 POST 路径；
-- `examples/send_example.sh` 实跑成功并打印 `passed: True max_abs_error: 7.33e-15`；
-- 新增 4 个路由别名经 TestClient 逐一验证均 200 且 passed。
-- 实测后已停止该临时 uvicorn 进程，8000 端口释放，避免与 Compose 端口映射冲突。
+- 整文件 `POST /memory/analyze` → 200，存活 4 笔/456 B；
+- httpx 真正 `Transfer-Encoding: chunked`（每块 333 B）→ 200，结论一致，
+  `request.streaming=true`、`bytes_received=1144378`；
+- 截断 JSON → 400 `trace_format_error`；无标记 → 400；标记交叠 → 400；
+  同址未释放又分配 → 400；无主释放 → 200 且 `unmatched_frees_skipped=1`。
 
-### 3. 规模/性能与内存边界抽测
+### 4. 有界外存路径（13,502 条相关事件、乱序，HTTP 实测）
 
-| 用例 | T / L / U / V·D / 块数 | 耗时 | 最大误差 | 对齐峰值字节（记账口径） |
-|---|---|---|---|---|
-| 均衡大块矩阵 | 240 / 48 / 97 / 32·16 / 8 | 0.29 s | 1.8e-12 | 83,728（单张整段 α 表为 186,240） |
-| 倾斜分块 200+40 | 240 / 48 / 97 / 32·16 / 2 | 0.16 s | 2.0e-12 | 518,352（随最大块 200 行增长） |
-| 长目标 | 260 / 200 / 401 / 31·8 / 4 | 0.25 s | 3.2e-13 | 654,512 |
+- 9,000 笔分配 + 4,500 笔释放 + 2 标记，shuffle 后上传（约 1.6 MB）：
+  `spill_run_files=3`、`peak_temp_file_bytes=1,056,274`、
+  `max_buffered_events_observed=4096`（精确封顶）、
+  sqlite 下沉 4,904 行、`live_allocations_peak=9000`；
+- 存活笔数 4,500 与手算 `N - ceil(N/2)` 一致；请求结束临时文件残留 **0**。
 
-记账口径：峰值 = 跨块驻留的 K 个边界向量（`K·U·8`）+ 梯度阶段最大块同时驻留的
-`A/D/E/g_i` 表字节（含 dtype 字节与行递推临时量），明细见响应
-`alignment.memory_breakdown`。结构约束（不拼接整段声学输出、任一时刻仅一块头图）
-由代码路径保证并在响应中回传标志。
+### 5. 地址复用样例（乱序输入）
 
-### 4. Docker 配置核对
+块 1 三笔分配合计 2,000 B（A:1000 已释放、A 同址再分配 600、B:400 边界时刻释放），
+到块 0 开始**仅 1 笔/600 B 存活**，边界前已释放 2 笔；末块 0 的 250 B 在轨迹结束存活。
 
-- `docker-compose.yml` 已用 PyYAML 解析，服务/端口/健康检查结构正确；
-- `Dockerfile` 中 `torch==2.15.0+cpu --index-url https://download.pytorch.org/whl/cpu`
-  与本地成功安装并实测的版本/索引一致（pip 可解析）；`requirements.txt` 钉版本均为
-  本地实测组合；全部 Python 文件 `py_compile` 通过。
+### 6. 回归与编译
+
+- `python -m app.selfcheck`：**242 项全过**（原 CTC 227 项数值结论不变，
+  主样例 loss 差 0、dW 7.3e-15、db 1.8e-15，对齐峰值 1136 B、重算 24 帧）；
+- `pytest tests/`：**22 项全过**（CTC 3 + 轨迹分析 19）；
+- 全部 Python 文件 `py_compile` 通过。
 
 ---
 
 ## 三、余项与限制（如实说明）
 
-1. **本沙箱没有 Docker CLI / daemon / `/var/run/docker.sock`**（`which docker` 为空、
-   无 sudo），因此未能在本机实际执行 `docker compose build/up`。Compose/Dockerfile
-   按标准写法编写并做了 YAML/依赖解析核对；应用已在**完全相同的依赖版本**下用
-   venv + uvicorn 完成真实 HTTP 实测。交付环境中执行 `docker compose up --build`
-   后运行 `./examples/send_example.sh` 即可复核；若构建环境无法访问
-   download.pytorch.org / PyPI，需准备对应 wheel 缓存或镜像源。
-2. 请求 JSON 模式是依据任务描述设计的规范契约（仓库初始提交为空归档、无平台测试
-   脚手架）；已对常见字段命名做别名容错并提供 4 个等价路径。若评测方有既定 schema，
-   适配集中在 `app/ctc_chunk.py::normalize_payload` 与 `app/main.py` 路由装饰器。
-3. 数值默认 float64；float32 在抽测用例上误差 ~7e-7（满足 1e-6 但余量小于 float64），
-   对极大/极长请求如需 float32 建议仍以本接口返回的 `comparison` 为准。
-4. `alignment_state_peak_bytes` 是本实现的显式记账值（不同参考实现数值不同），
-   可复核公式与明细；它度量对齐 DP 状态而非声学头反传图（后者由“逐块建图/释放”
-   结构与 `max_concurrent_acoustic_head_backprop_graphs=1` 保证）。
-5. 服务为内网核对工具，未加鉴权/限流；未做高并发压测（FastAPI 同步路由在线程池
-   执行，torch 默认 4 线程，可用 `CTC_TORCH_THREADS` 调整）。
-6. 按约定未自行创建 git commit；全部交付物位于 `/workspace` 工作树（未跟踪新文件），
-   现有分支 `main` 与 `redo/b7610e98-...` 均指向同一个空的初始归档提交。
+1. **本沙箱无 Docker CLI/daemon**（`which docker` 为空、无 sudo），未实跑
+   `docker compose build/up`。Dockerfile/compose 沿用已验证的标准写法且无需为本次
+   改动修改（`COPY app`、`COPY examples` 已覆盖新文件，依赖不变）；应用已在**完全
+   相同的依赖版本**下用 venv + 真实 uvicorn 完成 HTTP 实测。交付环境
+   `docker compose up --build` 后运行 `./examples/send_example.sh` 与
+   `./examples/send_memory_trace.sh` 即可复核。
+2. 本机 torch 为按交付版本 `2.15.0+cpu` 从官方 CPU 索引安装（沙箱初始无 pip/venv，
+   经 get-pip + virtualenv 引导到 `/tmp/ctc-venv`）；运行期的 NumPy 缺失警告不影响
+   本服务（未使用 numpy）。
+3. 标记约定固定为 `ctc_chunk_<i>_(recompute|backward)`；分析器只认 complete(`ph=X`)
+   标记。若评测方使用 B/E 配对事件或不同命名，适配集中在 `trace_analyzer.py` 的
+   `_MARKER_RE` 与 `_normalize_event`。
+4. 存活口径以“标记区间内发生的分配”为属主；标记区间外的分配仍参与同址匹配（避免
+   误报双重分配），但不计入任何块。地址按 `Addr` 精确相等配对（与 profiler 事件
+   口径一致），不做区间/包含匹配。
+5. 4096 上限为题目要求的固定常量（`MAX_EVENTS`）；外存归并使内存与总事件数解耦，
+   代价是大轨迹产生等量级临时文件，峰值字节已在报告中公开。
+6. 服务为内网核对工具，未加鉴权/限流；`/memory/analyze` 为同步 CPU 解析在线程池
+   调度的 async 路由中运行，超大请求受 uvicorn/反代请求体与超时策略约束。
+7. 按约定未自行创建 git commit；全部交付物位于 `/workspace` 工作树。
 
 ---
 
@@ -162,12 +141,21 @@ DP 正确性的独立验证（开发期原型，`/tmp/ctc-work/proto_ctc2.py`）
 
 ```bash
 # 自测（不需要 Docker）
-/tmp/ctc-venv/bin/python -m app.selfcheck            # 或 ./run_tests.sh
-# pytest 入口（需 pip install pytest）
-pytest -q tests/test_ctc_verify.py
-# 服务 + 样例
-uvicorn app.main:app --host 0.0.0.0 --port 8000     # 在 /workspace 下
-./examples/send_example.sh
+/tmp/ctc-venv/bin/python -m app.selfcheck     # 242 项
+pytest -q tests/                              # 22 项
+
+# 1) 导出单次运行的 Chrome Trace（profile_memory=True）
+python scripts/export_trace.py \
+    --request examples/repeat_labels_across_chunks.json --out /tmp/ctc-trace.json
+
+# 2) 启动服务并做流式内存分析
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+curl -sS -X POST http://127.0.0.1:8000/memory/analyze \
+    -H 'Content-Type: application/json' --data-binary @/tmp/ctc-trace.json | python3 -m json.tool
+
+# 3) 地址复用样例（含边界时刻释放、乱序）
+./examples/send_memory_trace.sh
+
 # 交付启动
 docker compose up --build
 ```

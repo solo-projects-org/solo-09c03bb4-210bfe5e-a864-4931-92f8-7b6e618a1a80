@@ -29,12 +29,14 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional
 
 import torch
 import torch.nn.functional as F
+from torch.profiler import ProfilerActivity, profile, record_function
 
 logger = logging.getLogger("ctc_chunk")
 
@@ -43,6 +45,18 @@ DEFAULT_TOLERANCE = 1e-6
 DEFAULT_SEED = 20261208
 DEFAULT_HEAD_SCALE = 0.35
 DEFAULT_BIAS_SCALE = 0.15
+
+# Profiler 标记命名约定（app/trace_analyzer.py 以同一正则识别）：
+#   ctc_chunk_<块号>_recompute / ctc_chunk_<块号>_backward
+MARKER_RECOMPUTE = "ctc_chunk_{chunk}_recompute"
+MARKER_BACKWARD = "ctc_chunk_{chunk}_backward"
+
+
+@contextmanager
+def _profiler_marker(name: str) -> Iterator[None]:
+    """记录分块重算/反传区间；未启用 profiler 时 record_function 自身是空操作。"""
+    with record_function(name):
+        yield
 
 _DTYPE_MAP = {
     "float64": torch.float64,
@@ -538,37 +552,42 @@ def _chunked_ctc(data: PreparedData, req: NormalizedRequest,
         n = data.counts[i]
         a_prev = virtual if i == 0 else a_end[i - 1]
 
-        with torch.no_grad():
-            logp0 = F.log_softmax(Fi @ data.W0.t() + data.b0, dim=-1)
-            E = gather_emissions(logp0, z)
+        # —— 标记区间 1：本块前向对齐表重算（alpha/beta/D + 后验系数 g）——
+        with _profiler_marker(MARKER_RECOMPUTE.format(chunk=i)):
+            with torch.no_grad():
+                logp0 = F.log_softmax(Fi @ data.W0.t() + data.b0, dim=-1)
+                E = gather_emissions(logp0, z)
 
-        # 重算该块前向 alpha 表（n 行）
-        A = torch.empty((n, U), dtype=dtype)
-        prev = a_prev
-        for t in range(n):
-            prev = forward_row(prev, E[t], jdm)
-            A[t] = prev
+            # 重算该块前向 alpha 表（n 行）
+            A = torch.empty((n, U), dtype=dtype)
+            prev = a_prev
+            for t in range(n):
+                prev = forward_row(prev, E[t], jdm)
+                A[t] = prev
 
-        # 重算该块后向 D 表（n 行），边界来自后一块 C[0] 或全局终止条件
-        D = torch.full((n, U), _NEG_INF, dtype=dtype)
-        if c_carry is None:
-            # 全局最后一帧：空后缀，仅两个合法终止状态（末尾空白 / 最后一个目标）
-            D[n - 1, U - 1] = 0.0
-            D[n - 1, U - 2] = 0.0
-        else:
-            D[n - 1] = backward_row(c_carry, jsm)
-        for j in range(n - 2, -1, -1):
-            q = E[j + 1] + D[j + 1]
-            D[j] = backward_row(q, jsm)
-        C0 = E[0] + D[0]
-        c_carry = C0.detach()
+            # 重算该块后向 D 表（n 行），边界来自后一块 C[0] 或全局终止条件
+            D = torch.full((n, U), _NEG_INF, dtype=dtype)
+            if c_carry is None:
+                # 全局最后一帧：空后缀，仅两个合法终止状态（末尾空白 / 最后一个目标）
+                D[n - 1, U - 1] = 0.0
+                D[n - 1, U - 2] = 0.0
+            else:
+                D[n - 1] = backward_row(c_carry, jsm)
+            for j in range(n - 2, -1, -1):
+                q = E[j + 1] + D[j + 1]
+                D[j] = backward_row(q, jsm)
+            C0 = E[0] + D[0]
+            c_carry = C0.detach()
 
-        g_i = posterior_coefficients(A, D, log_z, V, z)
-        recomputed_alpha_rows += n
-        recomputed_beta_rows += n
+            g_i = posterior_coefficients(A, D, log_z, V, z)
+            recomputed_alpha_rows += n
+            recomputed_beta_rows += n
 
-        table_bytes = (A.numel() + D.numel() + E.numel() + g_i.numel()) * dt_bytes
-        with meter.scope(f"chunk_{i}_recomputed_tables", table_bytes):
+            table_bytes = (A.numel() + D.numel() + E.numel() + g_i.numel()) * dt_bytes
+            meter.add(table_bytes)
+
+        # —— 标记区间 2：仅本块声学头建图反传 ——
+        with _profiler_marker(MARKER_BACKWARD.format(chunk=i)):
             # —— 关键约束：这里只为当前块的声学头建立反传图 ——
             W_chunk = data.W0.clone().detach().requires_grad_(True)
             b_chunk = data.b0.clone().detach().requires_grad_(True)
@@ -581,6 +600,7 @@ def _chunked_ctc(data: PreparedData, req: NormalizedRequest,
             # autograd.grad 默认释放该图；显式删除所有中间引用
             del W_chunk, b_chunk, logp_chunk, surrogate, gW_i, gb_i
 
+        meter.remove(table_bytes)
         del A, D, E, g_i, C0
 
     meter.remove(boundary_bytes)
@@ -612,6 +632,13 @@ def _chunked_ctc(data: PreparedData, req: NormalizedRequest,
             "boundary_state_bytes": boundary_bytes,
             "max_chunk_valid_frames": max(data.counts),
             "peak_scope_accounting": {k: int(v) for k, v in meter.scope_bytes.items()},
+            "profiler_markers": {
+                "convention": "ctc_chunk_<chunk_index>_(recompute|backward)",
+                "recompute_markers": [MARKER_RECOMPUTE.format(chunk=i) for i in range(K)],
+                "backward_markers": [MARKER_BACKWARD.format(chunk=i) for i in range(K)],
+                "note": "重算/反传区间由 torch.profiler.record_function 标记，"
+                        "配合 profile_memory=True 导出的 Chrome Trace 可做跨块存活分析",
+            },
         },
     }
     return {
@@ -753,3 +780,37 @@ def run_verification(raw: Any) -> dict[str, Any]:
         },
         "alignment": alignment,
     }
+
+
+def run_profiled_verification(raw: Any, trace_path: str) -> dict[str, Any]:
+    """带 PyTorch Profiler 的**单次运行**：执行核对并导出 Chrome Trace JSON。
+
+    - ``activities=[CPU]``、``profile_memory=True``：记录 CPU 张量分配/释放
+      （trace 中 ``name="[memory]"`` 的 ``cpu_instant_event``，``args.Addr`` 与
+      带符号 ``args.Bytes``）。
+    - 分块阶段 B 的每块重算/反传由 ``record_function`` 标记为
+      ``ctc_chunk_<i>_recompute`` / ``ctc_chunk_<i>_backward``（complete 事件）。
+    - 同一次 ``run_verification`` 调用只跑一遍分块路+参考路，保证标记与内存
+      事件来自同一次运行；trace 写入 ``trace_path`` 后返回普通核对响应。
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(trace_path)), exist_ok=True)
+
+    def _export(prof: Any) -> None:
+        prof.export_chrome_trace(trace_path)
+        logger.info("chrome trace (profile_memory) exported: %s", trace_path)
+
+    with profile(
+        activities=[ProfilerActivity.CPU],
+        profile_memory=True,
+        record_shapes=False,
+        on_trace_ready=_export,
+    ) as prof:
+        result = run_verification(raw)
+    prof.step()
+    result["profiler_trace"] = {
+        "path": trace_path,
+        "profile_memory": True,
+        "activities": ["cpu"],
+        "marker_convention": "ctc_chunk_<chunk_index>_(recompute|backward)",
+    }
+    return result
