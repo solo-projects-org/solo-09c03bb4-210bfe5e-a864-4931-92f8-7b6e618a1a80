@@ -1,0 +1,211 @@
+{
+  "service": "ctc-chunk-verify",
+  "status": "ok",
+  "legal_alignment": true,
+  "reason": null,
+  "request_summary": {
+    "chunk_count_in_request": 2,
+    "chunk_count_used": 2,
+    "feature_dim": 4,
+    "vocab_size": 7,
+    "targets": [
+      3,
+      3
+    ],
+    "target_length": 2,
+    "blank": 0,
+    "precision": "float64",
+    "total_valid_frames": 12,
+    "valid_frames_per_chunk": [
+      6,
+      6
+    ],
+    "padded_frames_skipped": 3,
+    "head_provided_by_request": true,
+    "deterministic_seed": null
+  },
+  "loss": {
+    "chunked_sum": 15.850800310296796,
+    "reference_sum": 15.850800310296796,
+    "abs_diff": 0.0,
+    "reduction": "sum"
+  },
+  "gradients": {
+    "weight": {
+      "chunked": [
+        [
+          2.2643614575689295,
+          -1.4045009407081976,
+          -1.0182098820119352,
+          -0.05585336291297027
+        ],
+        [
+          -0.32623223843329774,
+          0.7843037383256825,
+          -0.3088870877058019,
+          -0.5171293794416225
+        ],
+        [
+          -0.48477701313378463,
+          0.13849221064621278,
+          0.19462031797720825,
+          -0.36617590785502246
+        ],
+        [
+          -0.15606640247784564,
+          0.5349836047609575,
+          -0.5031622784177019,
+          3.0080299638662966
+        ],
+        [
+          -0.4264672586943879,
+          -0.5601041101068833,
+          0.7035114575270353,
+          -1.1822376797645628
+        ],
+        [
+          -0.5061781829812644,
+          0.20959179075017856,
+          0.5088182882298882,
+          -0.39421077798294557
+        ],
+        [
+          -0.36464036184834925,
+          0.2972337063320494,
+          0.42330918440130744,
+          -0.4924228559091729
+        ]
+      ],
+      "reference": [
+        [
+          2.264361457568927,
+          -1.4045009407081903,
+          -1.0182098820119374,
+          -0.05585336291296611
+        ],
+        [
+          -0.32623223843329674,
+          0.7843037383256821,
+          -0.3088870877058033,
+          -0.5171293794416231
+        ],
+        [
+          -0.48477701313378385,
+          0.13849221064621228,
+          0.19462031797720764,
+          -0.36617590785502285
+        ],
+        [
+          -0.15606640247784712,
+          0.534983604760954,
+          -0.5031622784176955,
+          3.008029963866294
+        ],
+        [
+          -0.4264672586943874,
+          -0.5601041101068842,
+          0.7035114575270341,
+          -1.1822376797645626
+        ],
+        [
+          -0.5061781829812635,
+          0.2095917907501778,
+          0.5088182882298875,
+          -0.3942107779829459
+        ],
+        [
+          -0.3646403618483485,
+          0.2972337063320488,
+          0.4233091844013066,
+          -0.492422855909173
+        ]
+      ],
+      "shape": [
+        7,
+        4
+      ],
+      "num_elements": 28,
+      "max_abs_diff": 7.327471962526033e-15,
+      "mean_abs_diff": 1.5582773167060234e-15,
+      "max_abs_diff_flat_index": 1,
+      "elements_within_tolerance": 28,
+      "elements_total": 28
+    },
+    "bias": {
+      "chunked": [
+        -3.660129433709344,
+        1.8377691360665975,
+        1.262277886695612,
+        -4.372707545980452,
+        1.9526530135675688,
+        1.477011397949196,
+        1.503125545410822
+      ],
+      "reference": [
+        -3.660129433709345,
+        1.8377691360665982,
+        1.2622778866956117,
+        -4.37270754598045,
+        1.9526530135675686,
+        1.4770113979491957,
+        1.5031255454108217
+      ],
+      "shape": [
+        7
+      ],
+      "num_elements": 7,
+      "max_abs_diff": 1.7763568394002505e-15,
+      "mean_abs_diff": 6.344131569286609e-16,
+      "max_abs_diff_flat_index": 3,
+      "elements_within_tolerance": 7,
+      "elements_total": 7
+    }
+  },
+  "comparison": {
+    "tolerance": 1e-06,
+    "criterion": "分块路与参考路损失及 W/b 梯度逐项绝对误差 <= tolerance",
+    "max_abs_loss_error": 0.0,
+    "max_abs_weight_grad_error": 7.327471962526033e-15,
+    "max_abs_bias_grad_error": 1.7763568394002505e-15,
+    "max_abs_error_overall": 7.327471962526033e-15,
+    "weight_elements_within_tolerance": 28,
+    "weight_elements_total": 28,
+    "bias_elements_within_tolerance": 7,
+    "bias_elements_total": 7,
+    "passed": true
+  },
+  "alignment": {
+    "expanded_target_length": 5,
+    "chunk_valid_frames": [
+      6,
+      6
+    ],
+    "total_valid_frames": 12,
+    "padded_frames_skipped": 3,
+    "phase_a_alignment_frames": 12,
+    "recomputed_alignment_frames": 24,
+    "recompute_breakdown": {
+      "forward_alpha_rows_recomputed": 12,
+      "backward_beta_rows_recomputed": 12,
+      "note": "梯度阶段每块重算 n_i 行 alpha 与 n_i 行 beta/D，合计 2*T"
+    },
+    "alignment_state_peak_bytes": 1136,
+    "alignment_peak_bytes": 1136,
+    "max_concurrent_acoustic_head_backprop_graphs": 1,
+    "full_acoustic_output_concatenated_in_chunked_path": false,
+    "memory_breakdown": {
+      "dtype": "float64",
+      "dtype_bytes": 8,
+      "expanded_length_U": 5,
+      "vocab_size_V": 7,
+      "chunk_count": 2,
+      "boundary_state_vectors": 2,
+      "boundary_state_bytes": 80,
+      "max_chunk_valid_frames": 6,
+      "peak_scope_accounting": {
+        "chunk_1_recomputed_tables": 1056,
+        "chunk_0_recomputed_tables": 1056
+      }
+    }
+  }
+}
